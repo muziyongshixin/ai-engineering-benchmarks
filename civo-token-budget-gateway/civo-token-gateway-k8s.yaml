@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-gateway
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: token-gateway-config
+  namespace: llm-gateway
+data:
+  UPSTREAM_URL: "http://vllm-service.llm-inference.svc.cluster.local:8000"
+  RPM_LIMIT: "20"
+  TPM_LIMIT: "8000"
+  LOOP_THRESHOLD: "4"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: token-budget-gateway
+  namespace: llm-gateway
+  labels:
+    app: token-budget-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: token-budget-gateway
+  template:
+    metadata:
+      labels:
+        app: token-budget-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: gateway
+          image: python:3.12-slim
+          command:
+            - python3
+            - /app/token_budget_gateway.py
+            - --listen-port=8080
+            - --upstream=$(UPSTREAM_URL)
+            - --rpm=$(RPM_LIMIT)
+            - --tpm=$(TPM_LIMIT)
+            - --loop-threshold=$(LOOP_THRESHOLD)
+          envFrom:
+            - configMapRef:
+                name: token-gateway-config
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: gateway-code
+              mountPath: /app
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "128Mi"
+      volumes:
+        - name: gateway-code
+          configMap:
+            name: token-gateway-source
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: token-budget-gateway
+  namespace: llm-gateway
+spec:
+  selector:
+    app: token-budget-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: token-budget-gateway-ingress
+  namespace: llm-gateway
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+spec:
+  rules:
+    - host: llm-api.example.civo.dev
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: token-budget-gateway
+                port:
+                  number: 80
